@@ -164,6 +164,9 @@ def extract_offers_from_dom(page) -> list[dict[str, Any]]:
             location_el = card.query_selector('[data-testid="location-date"]')
             location_text = location_el.inner_text().strip() if location_el else ""
 
+            img_el = card.query_selector("img")
+            photo_url = img_el.get_attribute("src") if img_el else None
+
             ad_id = None
             if href:
                 import re
@@ -177,6 +180,7 @@ def extract_offers_from_dom(page) -> list[dict[str, Any]]:
                 "url": href,
                 "_price_label": price_label,
                 "_location_text": location_text,
+                "_photo_url": photo_url,
             })
         except Exception:
             continue
@@ -230,10 +234,18 @@ def write_and_open_report(new_offers: list[dict[str, Any]]) -> None:
         price, city = offer_price_and_city(offer)
         price = html_escape.escape(str(price))
         city = html_escape.escape(str(city))
+        photo_url = extract_photo_url(offer)
+        photo_html = (
+            f'<img src="{html_escape.escape(photo_url)}" alt="" class="thumb">'
+            if photo_url else '<div class="thumb thumb-placeholder">📱</div>'
+        )
         rows.append(f"""
         <li class="offer">
-          <a href="{url}" target="_blank" rel="noopener noreferrer">{title}</a>
-          <div class="meta">💰 {price} &nbsp;|&nbsp; 📍 {city}</div>
+          {photo_html}
+          <div class="offer-body">
+            <a href="{url}" target="_blank" rel="noopener noreferrer">{title}</a>
+            <div class="meta">💰 <b>{price}</b> &nbsp;|&nbsp; 📍 {city}</div>
+          </div>
         </li>""")
 
     page = f"""<!DOCTYPE html>
@@ -242,14 +254,20 @@ def write_and_open_report(new_offers: list[dict[str, Any]]) -> None:
 <meta charset="utf-8">
 <title>Нові оголошення iPhone — OLX</title>
 <style>
+  * {{ box-sizing:border-box; }}
   body {{ font-family: -apple-system, Segoe UI, Arial, sans-serif; background:#f4f4f5; margin:0; padding:24px; }}
-  h1 {{ font-size:18px; color:#222; }}
-  ul {{ list-style:none; padding:0; margin:16px 0 0; }}
-  .offer {{ background:#fff; border-radius:10px; padding:12px 16px; margin-bottom:10px;
-            box-shadow:0 1px 3px rgba(0,0,0,.08); }}
-  .offer a {{ font-size:16px; font-weight:600; color:#0a66c2; text-decoration:none; }}
-  .offer a:hover {{ text-decoration:underline; }}
-  .meta {{ margin-top:4px; font-size:13px; color:#555; }}
+  h1 {{ font-size:20px; color:#1a1a1a; margin-bottom:4px; }}
+  ul {{ list-style:none; padding:0; margin:16px 0 0; display:flex; flex-direction:column; gap:10px; }}
+  .offer {{ background:#fff; border-radius:14px; padding:12px; display:flex; gap:14px;
+            align-items:flex-start; box-shadow:0 1px 4px rgba(0,0,0,.08); transition:transform .1s; }}
+  .offer:hover {{ transform:translateY(-1px); box-shadow:0 3px 10px rgba(0,0,0,.12); }}
+  .thumb {{ width:88px; height:88px; border-radius:10px; object-fit:cover; flex-shrink:0; background:#eee; }}
+  .thumb-placeholder {{ display:flex; align-items:center; justify-content:center; font-size:32px; }}
+  .offer-body {{ display:flex; flex-direction:column; justify-content:center; min-width:0; }}
+  .offer a {{ font-size:15px; font-weight:600; color:#111; text-decoration:none; line-height:1.3; }}
+  .offer a:hover {{ color:#0a66c2; text-decoration:underline; }}
+  .meta {{ margin-top:6px; font-size:13px; color:#555; }}
+  .meta b {{ color:#1a7f37; }}
   .stamp {{ color:#999; font-size:12px; margin-top:20px; }}
 </style>
 </head>
@@ -264,34 +282,81 @@ def write_and_open_report(new_offers: list[dict[str, Any]]) -> None:
     webbrowser.open(REPORT_FILE.resolve().as_uri())
 
 
-def send_telegram_message(token: str, chat_id: str, text: str) -> None:
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
+def extract_photo_url(offer: dict[str, Any]) -> str | None:
+    """Дістає пряме посилання на фото оголошення. OLX API віддає шаблон з
+    плейсхолдерами розміру (;s={width}x{height}) — підставляємо конкретний розмір."""
+    photos = offer.get("photos") or []
+    if photos:
+        link = photos[0].get("link")
+        if link:
+            return link.replace("{width}", "800").replace("{height}", "600")
+    # DOM-фолбек кладе фото прямо в offer["_photo_url"]
+    return offer.get("_photo_url")
+
+
+def build_inline_keyboard(url: str) -> dict[str, Any]:
+    return {"inline_keyboard": [[{"text": "📱 Переглянути на OLX", "url": url}]]}
+
+
+def send_telegram_message(token: str, chat_id: str, text: str, url: str | None = None) -> None:
+    api_url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": False,
+    }
+    if url:
+        payload["reply_markup"] = json.dumps(build_inline_keyboard(url))
     try:
-        resp = requests.post(
-            url,
-            json={
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": False,
-            },
-            timeout=10,
-        )
+        resp = requests.post(api_url, json=payload, timeout=10)
         if resp.status_code != 200:
             print(f"[!] Telegram API відповів {resp.status_code}: {resp.text}", file=sys.stderr)
     except requests.RequestException as e:
         print(f"[!] Не вдалось надіслати в Telegram: {e}", file=sys.stderr)
 
 
+def send_telegram_photo(token: str, chat_id: str, photo_url: str, caption: str, url: str) -> bool:
+    """Шле фото оголошення з підписом і кнопкою. Повертає False, якщо не вдалось
+    (наприклад фото недоступне), щоб викликач зробив фолбек на звичайний текст."""
+    api_url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    payload = {
+        "chat_id": chat_id,
+        "photo": photo_url,
+        "caption": caption,
+        "parse_mode": "HTML",
+        "reply_markup": json.dumps(build_inline_keyboard(url)),
+    }
+    try:
+        resp = requests.post(api_url, json=payload, timeout=15)
+        if resp.status_code != 200:
+            print(f"[!] Telegram sendPhoto відповів {resp.status_code}: {resp.text}", file=sys.stderr)
+            return False
+        return True
+    except requests.RequestException as e:
+        print(f"[!] Не вдалось надіслати фото в Telegram: {e}", file=sys.stderr)
+        return False
+
+
 def notify_telegram(new_offers: list[dict[str, Any]], token: str, chat_id: str) -> None:
-    """Шле кожне нове оголошення окремим повідомленням — посилання в Telegram
-    автоматично клікабельне, прев'ю підтягне фото й заголовок з OLX."""
+    """Шле кожне нове оголошення окремим повідомленням: з фото оголошення (якщо є)
+    і кнопкою-посиланням замість голого URL в тексті."""
     for offer in reversed(new_offers):
         title = html_escape.escape(offer.get("title", "без назви"))
         url = offer.get("url", "")
         price, city = offer_price_and_city(offer)
-        text = f"📱 <b>{title}</b>\n💰 {html_escape.escape(str(price))} | 📍 {html_escape.escape(str(city))}\n{url}"
-        send_telegram_message(token, chat_id, text)
+        caption = (
+            f"📱 <b>{title}</b>\n"
+            f"💰 <b>{html_escape.escape(str(price))}</b>\n"
+            f"📍 {html_escape.escape(str(city))}"
+        )
+
+        photo_url = extract_photo_url(offer)
+        sent = False
+        if photo_url:
+            sent = send_telegram_photo(token, chat_id, photo_url, caption, url)
+        if not sent:
+            send_telegram_message(token, chat_id, caption, url)
 
 
 def run_once(query: str, seen: set[int], price_from: int | None, price_to: int | None,
