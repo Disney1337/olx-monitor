@@ -64,17 +64,39 @@ UA = (
 )
 
 
-def load_seen_ids() -> set[int]:
+def load_seen_ids() -> dict[str, float]:
+    """Повертає {id: остання відома ціна}. Підтримує старий формат (просто
+    список ID без цін) — такі записи отримують ціну None (без історії)."""
     if SEEN_FILE.exists():
         try:
-            return set(json.loads(SEEN_FILE.read_text(encoding="utf-8")))
+            raw = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return {str(i): None for i in raw}
+            if isinstance(raw, dict):
+                return {str(k): v for k, v in raw.items()}
         except (json.JSONDecodeError, OSError):
-            return set()
-    return set()
+            pass
+    return {}
 
 
-def save_seen_ids(ids: set[int]) -> None:
-    SEEN_FILE.write_text(json.dumps(sorted(ids)), encoding="utf-8")
+def save_seen_ids(seen: dict[str, float]) -> None:
+    SEEN_FILE.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
+
+
+def parse_price_number(offer: dict[str, Any]) -> float | None:
+    """Дістає ціну як число (грн) для порівняння — з API або з текстового лейбла DOM-фолбека."""
+    for param in offer.get("params", []):
+        if param.get("key") == "price":
+            value = param.get("value", {})
+            num = value.get("value")
+            if num is not None:
+                try:
+                    return float(num)
+                except (TypeError, ValueError):
+                    pass
+    label = offer.get("_price_label", "")
+    digits = "".join(ch for ch in label if ch.isdigit())
+    return float(digits) if digits else None
 
 
 def build_search_url(query: str, price_from: int | None, price_to: int | None) -> str:
@@ -338,14 +360,17 @@ def send_telegram_photo(token: str, chat_id: str, photo_url: str, caption: str, 
         return False
 
 
-def notify_telegram(new_offers: list[dict[str, Any]], token: str, chat_id: str) -> None:
-    """Шле кожне нове оголошення окремим повідомленням: з фото оголошення (якщо є)
-    і кнопкою-посиланням замість голого URL в тексті."""
+def notify_telegram(new_offers: list[dict[str, Any]], token: str, chat_id: str,
+                     best_id: str | None = None) -> None:
+    """Шле кожне нове оголошення окремим повідомленням: з фото (якщо є),
+    кнопкою-посиланням і бейджем 🏆, якщо це найдешевше серед нових."""
     for offer in reversed(new_offers):
         title = html_escape.escape(offer.get("title", "без назви"))
         url = offer.get("url", "")
         price, city = offer_price_and_city(offer)
+        badge = "🏆 <b>НАЙВИГІДНІША ЦІНА СЕРЕД НОВИХ</b>\n" if offer.get("id") == best_id else ""
         caption = (
+            f"{badge}"
             f"📱 <b>{title}</b>\n"
             f"💰 <b>{html_escape.escape(str(price))}</b>\n"
             f"📍 {html_escape.escape(str(city))}"
@@ -359,9 +384,39 @@ def notify_telegram(new_offers: list[dict[str, Any]], token: str, chat_id: str) 
             send_telegram_message(token, chat_id, caption, url)
 
 
-def run_once(query: str, seen: set[int], price_from: int | None, price_to: int | None,
+def notify_price_drop(offer: dict[str, Any], old_price: float, new_price: float,
+                       token: str, chat_id: str) -> None:
+    title = html_escape.escape(offer.get("title", "без назви"))
+    url = offer.get("url", "")
+    _, city = offer_price_and_city(offer)
+    drop = old_price - new_price
+    caption = (
+        f"🔥 <b>ЦІНА ВПАЛА!</b>\n"
+        f"📱 <b>{title}</b>\n"
+        f"💰 {old_price:.0f} грн → <b>{new_price:.0f} грн</b> (-{drop:.0f})\n"
+        f"📍 {html_escape.escape(str(city))}"
+    )
+    photo_url = extract_photo_url(offer)
+    sent = False
+    if photo_url:
+        sent = send_telegram_photo(token, chat_id, photo_url, caption, url)
+    if not sent:
+        send_telegram_message(token, chat_id, caption, url)
+
+
+def send_summary(token: str, chat_id: str, total_active: int, cheapest: float | None) -> None:
+    cheapest_line = f"💸 Найдешевше зараз: <b>{cheapest:.0f} грн</b>" if cheapest else "Поки що порожньо."
+    text = (
+        f"📊 <b>Підсумок перевірки</b>\n"
+        f"Активних оголошень у категорії: <b>{total_active}</b>\n"
+        f"{cheapest_line}"
+    )
+    send_telegram_message(token, chat_id, text)
+
+
+def run_once(query: str, seen: dict[str, float], price_from: int | None, price_to: int | None,
               open_browser: bool = True, telegram_token: str | None = None,
-              telegram_chat_id: str | None = None) -> set[int]:
+              telegram_chat_id: str | None = None) -> dict[str, float]:
     try:
         offers = fetch_offers_via_browser(query, price_from=price_from, price_to=price_to)
     except Exception as e:
@@ -374,24 +429,50 @@ def run_once(query: str, seen: set[int], price_from: int | None, price_to: int |
     if filtered_out:
         print(f"[i] Відсіяно {filtered_out} оголошень (чохли/скло/запчастини тощо).")
 
-    new_offers = [o for o in offers if o.get("id") not in seen]
+    # прив'язуємо кожному оголошенню числову ціну (для порівнянь і сортування)
+    for offer in offers:
+        offer["_numeric_price"] = parse_price_number(offer)
+
+    new_offers = [o for o in offers if str(o.get("id")) not in seen]
+    price_drops = []
+    for offer in offers:
+        oid = str(offer.get("id"))
+        old_price = seen.get(oid)
+        new_price = offer.get("_numeric_price")
+        if oid in seen and old_price is not None and new_price is not None and new_price < old_price:
+            price_drops.append((offer, old_price, new_price))
 
     if new_offers:
         print(f"\n=== Нові оголошення ({len(new_offers)}) ===")
         for offer in reversed(new_offers):
             print(format_offer(offer))
             print()
+
+        priced = [o for o in new_offers if o.get("_numeric_price") is not None]
+        best_id = min(priced, key=lambda o: o["_numeric_price"]).get("id") if priced else None
+
         if telegram_token and telegram_chat_id:
-            notify_telegram(new_offers, telegram_token, telegram_chat_id)
+            notify_telegram(new_offers, telegram_token, telegram_chat_id, best_id=best_id)
         elif open_browser:
             write_and_open_report(new_offers)
     else:
         print(f"[{time.strftime('%H:%M:%S')}] нових оголошень немає ({len(offers)} у видачі).")
 
+    if price_drops:
+        print(f"[i] Зниження ціни: {len(price_drops)} оголошень.")
+        if telegram_token and telegram_chat_id:
+            for offer, old_price, new_price in price_drops:
+                notify_price_drop(offer, old_price, new_price, telegram_token, telegram_chat_id)
+
+    all_prices = [o["_numeric_price"] for o in offers if o.get("_numeric_price") is not None]
+    if telegram_token and telegram_chat_id and offers:
+        send_summary(telegram_token, telegram_chat_id, len(offers),
+                      min(all_prices) if all_prices else None)
+
     for offer in offers:
-        oid = offer.get("id")
-        if oid is not None:
-            seen.add(oid)
+        oid = str(offer.get("id"))
+        if oid and oid != "None":
+            seen[oid] = offer.get("_numeric_price")
 
     return seen
 
@@ -437,3 +518,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
