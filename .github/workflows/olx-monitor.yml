@@ -1,0 +1,38 @@
+name: OLX iPhone Monitor
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Встановити залежності
+        run: |
+          pip install requests playwright
+          playwright install --with-deps chromium
+
+      - name: Запустити перевірку
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python olx_iphone_monitor.py --once --query "iphone xs" --price-to 1500 --no-browser
+
+      - name: Зберегти seen_ids.json назад у репозиторій
+        run: |
+          git config user.name "olx-monitor-bot"
+          git config user.email "actions@github.com"
+          git add seen_ids.json
+          git diff --cached --quiet || git commit -m "update seen_ids [skip ci]"
+          git push
